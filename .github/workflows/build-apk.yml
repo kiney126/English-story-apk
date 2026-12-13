@@ -1,0 +1,190 @@
+name: Build Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Generate Android project & TTS bridge
+        run: |
+          mkdir -p app/src/main/assets app/src/main/java/com/storybridge/app
+
+          python3 - << 'PY'
+          html = open('english_story_reader.html', 'r', encoding='utf-8').read()
+          old_tts = """    function speakText(text, rate = 1.0, onEnd = null) {"""
+          bridge = """    let pendingAndroidTtsOnEnd = null;
+          window.__onAndroidTtsDone = function() {
+            const cb = pendingAndroidTtsOnEnd;
+            pendingAndroidTtsOnEnd = null;
+            if (cb) cb();
+          };
+          function speakText(text, rate = 1.0, onEnd = null) {
+            if (window.AndroidTTS && typeof window.AndroidTTS.speak === 'function') {
+              pendingAndroidTtsOnEnd = onEnd;
+              window.AndroidTTS.speak(text, rate);
+              return;
+            }"""
+          html = html.replace(old_tts, bridge, 1)
+          html = html.replace(
+              "if ('speechSynthesis' in window) window.speechSynthesis.cancel();",
+              "pendingAndroidTtsOnEnd = null; if (window.AndroidTTS && typeof window.AndroidTTS.stop === 'function') window.AndroidTTS.stop(); if ('speechSynthesis' in window) window.speechSynthesis.cancel();",
+              1
+          )
+          open('app/src/main/assets/index.html', 'w', encoding='utf-8').write(html)
+          PY
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "StoryBridgeAPK"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins { id 'com.android.application' version '8.2.2' apply false }
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.storybridge.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.storybridge.app"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+              </queries>
+              <application
+                  android:allowBackup="true"
+                  android:label="StoryBridge 雙語故事館"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:configChanges="orientation|screenSize|keyboardHidden" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/storybridge/app/MainActivity.java
+          package com.storybridge.app;
+          import android.annotation.SuppressLint;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import java.util.Locale;
+
+          public class MainActivity extends Activity implements TextToSpeech.OnInitListener {
+              private WebView webView;
+              private TextToSpeech tts;
+              private boolean ttsReady = false;
+
+              @SuppressLint("SetJavaScriptEnabled")
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  tts = new TextToSpeech(this, this);
+                  tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                      @Override public void onStart(String id) {}
+                      @Override public void onDone(String id) { notifyJsDone(); }
+                      @Override public void onError(String id) { notifyJsDone(); }
+                  });
+                  webView = new WebView(this);
+                  WebSettings s = webView.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setAllowFileAccess(true);
+                  webView.setWebViewClient(new WebViewClient());
+                  webView.addJavascriptInterface(new AndroidTtsBridge(), "AndroidTTS");
+                  webView.loadUrl("file:///android_asset/index.html");
+                  setContentView(webView);
+              }
+
+              private void notifyJsDone() {
+                  runOnUiThread(() -> {
+                      if (webView != null) webView.evaluateJavascript("window.__onAndroidTtsDone && window.__onAndroidTtsDone();", null);
+                  });
+              }
+
+              @Override
+              public void onInit(int status) {
+                  if (status == TextToSpeech.SUCCESS) {
+                      int r = tts.setLanguage(Locale.US);
+                      ttsReady = (r != TextToSpeech.LANG_MISSING_DATA && r != TextToSpeech.LANG_NOT_SUPPORTED);
+                  }
+              }
+
+              private class AndroidTtsBridge {
+                  @JavascriptInterface
+                  public void speak(String text, float rate) {
+                      if (!ttsReady || tts == null) { notifyJsDone(); return; }
+                      tts.setSpeechRate(rate > 0 ? rate : 1.0f);
+                      tts.speak(text, TextToSpeech.QUEUE_FLUSH, new Bundle(), "sb_utterance");
+                  }
+                  @JavascriptInterface
+                  public void stop() { if (tts != null) tts.stop(); }
+              }
+
+              @Override public void onBackPressed() { if (webView != null && webView.canGoBack()) webView.goBack(); else super.onBackPressed(); }
+              @Override protected void onDestroy() { if (tts != null) { tts.stop(); tts.shutdown(); } super.onDestroy(); }
+          }
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StoryBridge-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
